@@ -2,13 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import { z } from 'zod';
 import {
   AuthenticatedRequest,
-  cleanupExpiredRecords,
   clearSessionCookie,
   createSession,
   deleteAllUserSessions,
@@ -22,20 +21,15 @@ import {
   verifyCode,
   verifyPassword,
 } from './auth.js';
-import { db } from './db.js';
+import { getConnectionString, getSql } from './db.js';
 import { isSmtpConfigured, sendVerificationEmail } from './mailer.js';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
-const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_PROD = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
 
-// Ensure admin account exists on startup
-ensureAdminUser();
-
-// Trust first reverse proxy (Railway, Render, Fly.io, Nginx, etc.)
 app.set('trust proxy', 1);
 
-// Security headers via Helmet
 app.use(
   helmet({
     contentSecurityPolicy: IS_PROD
@@ -99,9 +93,22 @@ const apiLimiter = rateLimit({
 
 app.use('/api', apiLimiter);
 
-// Periodically purge expired sessions & codes
-cleanupExpiredRecords();
-setInterval(cleanupExpiredRecords, 1000 * 60 * 30).unref();
+// Ensure DB schema & admin user exist before handling any /api request
+app.use('/api', async (_req, res, next) => {
+  if (!getConnectionString()) {
+    res.status(503).json({
+      error: 'Database is not configured. Connect Neon Postgres (DATABASE_URL) and redeploy.',
+    });
+    return;
+  }
+  try {
+    await ensureAdminUser();
+    next();
+  } catch (err) {
+    console.error('Database initialization failed:', err);
+    res.status(500).json({ error: 'Database connection failed.' });
+  }
+});
 
 // --- Validation Schemas ---
 const emailSchema = z.string().trim().toLowerCase().email('Enter a valid email address.').max(254);
@@ -110,13 +117,12 @@ const passwordSchema = z
   .min(8, 'Password must be at least 8 characters.')
   .max(128, 'Password is too long.');
 const codeSchema = z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code.');
+const nameSchema = z.string().trim().max(80, 'Name is too long.');
 
 const loginSchema = z.object({
   email: emailSchema,
   password: passwordSchema,
 });
-
-const nameSchema = z.string().trim().max(80, 'Name is too long.');
 
 const registerVerifySchema = z.object({
   email: emailSchema,
@@ -201,64 +207,65 @@ const importDataSchema = z.object({
   settings: settingsSchema.optional(),
 });
 
-function loadUserFinanceData(userId: string) {
-  const userRow = db
-    .prepare('SELECT id, email, currency_symbol FROM users WHERE id = ?')
-    .get(userId) as { id: string; email: string; currency_symbol: string } | undefined;
+async function loadUserFinanceData(userId: string) {
+  const sql = getSql();
+  const [userRows, accountRows, categoryRows, transactionRows] = await Promise.all([
+    sql`SELECT id, email, currency_symbol FROM users WHERE id = ${userId} LIMIT 1`,
+    sql`
+      SELECT id, name, type, starting_balance, created_at
+      FROM accounts
+      WHERE user_id = ${userId}
+      ORDER BY created_at ASC
+    `,
+    sql`SELECT id, name, type FROM categories WHERE user_id = ${userId} ORDER BY name ASC`,
+    sql`
+      SELECT id, type, amount, date, account_id, to_account_id, category_id, note, created_at
+      FROM transactions
+      WHERE user_id = ${userId}
+      ORDER BY date DESC, created_at DESC
+    `,
+  ]);
 
-  const accountRows = db
-    .prepare(
-      'SELECT id, name, type, starting_balance, created_at FROM accounts WHERE user_id = ? ORDER BY created_at ASC'
-    )
-    .all(userId) as Array<{
-    id: string;
-    name: string;
-    type: string;
-    starting_balance: number;
-    created_at: string;
-  }>;
-
-  const categoryRows = db
-    .prepare('SELECT id, name, type FROM categories WHERE user_id = ? ORDER BY name ASC')
-    .all(userId) as Array<{ id: string; name: string; type: string }>;
-
-  const transactionRows = db
-    .prepare(
-      `SELECT id, type, amount, date, account_id, to_account_id, category_id, note, created_at
-       FROM transactions
-       WHERE user_id = ?
-       ORDER BY date DESC, created_at DESC`
-    )
-    .all(userId) as Array<{
-    id: string;
-    type: string;
-    amount: number;
-    date: string;
-    account_id: string;
-    to_account_id: string | null;
-    category_id: string | null;
-    note: string | null;
-    created_at: string;
-  }>;
+  const userRow = userRows[0] as { id: string; email: string; currency_symbol: string } | undefined;
 
   return {
     version: 1,
-    accounts: accountRows.map((a) => ({
+    accounts: (
+      accountRows as Array<{
+        id: string;
+        name: string;
+        type: string;
+        starting_balance: number;
+        created_at: string;
+      }>
+    ).map((a) => ({
       id: a.id,
       name: a.name,
       type: a.type,
-      startingBalance: a.starting_balance,
+      startingBalance: Number(a.starting_balance),
       createdAt: a.created_at,
     })),
-    categories: categoryRows.map((c) => ({
+    categories: (categoryRows as Array<{ id: string; name: string; type: string }>).map((c) => ({
       id: c.id,
       name: c.name,
       type: c.type,
     })),
-    transactions: transactionRows.map((t) => ({
+    transactions: (
+      transactionRows as Array<{
+        id: string;
+        type: string;
+        amount: number;
+        date: string;
+        account_id: string;
+        to_account_id: string | null;
+        category_id: string | null;
+        note: string | null;
+        created_at: string;
+      }>
+    ).map((t) => ({
       id: t.id,
       type: t.type,
-      amount: t.amount,
+      amount: Number(t.amount),
       date: t.date,
       accountId: t.account_id,
       toAccountId: t.to_account_id ?? undefined,
@@ -274,96 +281,96 @@ function loadUserFinanceData(userId: string) {
 }
 
 // --- Auth Routes ---
-
-// Step 1 of Registration: request email verification code
-app.post('/api/auth/register/request-code', authLimiter, async (req, res) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
-    return;
-  }
-
-  const { email } = parsed.data;
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
-    return;
-  }
-
-  const code = issueVerificationCode(email, 'register');
+app.post('/api/auth/register/request-code', authLimiter, async (req, res, next) => {
   try {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { email } = parsed.data;
+    const existing = await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`;
+    if (existing.length > 0) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const code = await issueVerificationCode(email, 'register');
     const result = await sendVerificationEmail(email, code, 'register');
     res.json({
       ok: true,
       deliveredViaSmtp: result.deliveredViaSmtp,
-      // Only expose devCode locally when SMTP is not configured
       ...(!IS_PROD && !result.deliveredViaSmtp ? { devCode: code } : {}),
     });
   } catch (err) {
-    console.error('Failed to send registration email:', err);
-    res.status(500).json({ error: 'Failed to send verification email.' });
+    next(err);
   }
 });
 
-// Step 2 of Registration: verify code & create account
-app.post('/api/auth/register/verify', authLimiter, (req, res) => {
-  const parsed = registerVerifySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
-    return;
-  }
-
-  const { email, password, code, name } = parsed.data;
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
-    return;
-  }
-
-  const check = verifyCode(email, 'register', code);
-  if (!check.ok) {
-    res.status(400).json({ error: check.error });
-    return;
-  }
-
-  const userId = `usr_${crypto.randomUUID()}`;
-  const passwordHash = hashPassword(password);
-  const createdAt = new Date().toISOString();
-  const displayName = name?.trim() ?? '';
-
-  db.prepare(
-    `INSERT INTO users (id, email, name, password_hash, role, email_verified, currency_symbol, theme, created_at)
-     VALUES (?, ?, ?, ?, 'user', 1, '$', 'dark', ?)`
-  ).run(userId, email, displayName, passwordHash, createdAt);
-
-  const session = createSession(userId);
-  setSessionCookie(res, session.rawToken, session.expiresAt);
-
-  res.status(201).json({
-    user: { id: userId, email, name: displayName, role: 'user' },
-    data: loadUserFinanceData(userId),
-  });
-});
-
-// Step 1 of Forgot Password: send verification code
-app.post('/api/auth/forgot-password/request-code', authLimiter, async (req, res) => {
-  const parsed = forgotRequestSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Enter a valid email.' });
-    return;
-  }
-
-  const { email } = parsed.data;
-  const userRow = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-
-  if (!userRow) {
-    // Generic response to avoid leaking whether an email is registered
-    res.json({ ok: true, deliveredViaSmtp: isSmtpConfigured });
-    return;
-  }
-
-  const code = issueVerificationCode(email, 'reset');
+app.post('/api/auth/register/verify', authLimiter, async (req, res, next) => {
   try {
+    const parsed = registerVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { email, password, code, name } = parsed.data;
+    const existing = await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`;
+    if (existing.length > 0) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const check = await verifyCode(email, 'register', code);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    const userId = `usr_${crypto.randomUUID()}`;
+    const passwordHash = hashPassword(password);
+    const createdAt = new Date().toISOString();
+    const displayName = name?.trim() ?? '';
+
+    await sql`
+      INSERT INTO users (id, email, name, password_hash, role, email_verified, currency_symbol, theme, created_at)
+      VALUES (${userId}, ${email}, ${displayName}, ${passwordHash}, 'user', 1, '$', 'dark', ${createdAt})
+    `;
+
+    const session = await createSession(userId);
+    setSessionCookie(res, session.rawToken, session.expiresAt);
+
+    res.status(201).json({
+      user: { id: userId, email, name: displayName, role: 'user' },
+      data: await loadUserFinanceData(userId),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/forgot-password/request-code', authLimiter, async (req, res, next) => {
+  try {
+    const parsed = forgotRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Enter a valid email.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { email } = parsed.data;
+    const rows = await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`;
+
+    if (rows.length === 0) {
+      res.json({ ok: true, deliveredViaSmtp: isSmtpConfigured });
+      return;
+    }
+
+    const code = await issueVerificationCode(email, 'reset');
     const result = await sendVerificationEmail(email, code, 'reset');
     res.json({
       ok: true,
@@ -371,668 +378,745 @@ app.post('/api/auth/forgot-password/request-code', authLimiter, async (req, res)
       ...(!IS_PROD && !result.deliveredViaSmtp ? { devCode: code } : {}),
     });
   } catch (err) {
-    console.error('Failed to send reset email:', err);
-    res.status(500).json({ error: 'Failed to send verification email.' });
+    next(err);
   }
 });
 
-// Step 2 of Forgot Password: verify code & set new password
-app.post('/api/auth/forgot-password/verify', authLimiter, (req, res) => {
-  const parsed = forgotVerifySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
-    return;
+app.post('/api/auth/forgot-password/verify', authLimiter, async (req, res, next) => {
+  try {
+    const parsed = forgotVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { email, code, newPassword } = parsed.data;
+    const rows = (await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`) as Array<{
+      id: string;
+    }>;
+
+    const check = await verifyCode(email, 'reset', code);
+    if (rows.length === 0 || !check.ok) {
+      res.status(400).json({ error: !check.ok ? check.error : 'Verification code is invalid.' });
+      return;
+    }
+
+    await sql`UPDATE users SET password_hash = ${hashPassword(newPassword)} WHERE id = ${rows[0].id}`;
+    await deleteAllUserSessions(rows[0].id);
+
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-
-  const { email, code, newPassword } = parsed.data;
-  const userRow = db.prepare('SELECT id FROM users WHERE email = ?').get(email) as
-    | { id: string }
-    | undefined;
-
-  const check = verifyCode(email, 'reset', code);
-  if (!userRow || !check.ok) {
-    res.status(400).json({ error: !check.ok ? check.error : 'Verification code is invalid.' });
-    return;
-  }
-
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-    hashPassword(newPassword),
-    userRow.id
-  );
-  // Revoke all active sessions after password change
-  deleteAllUserSessions(userRow.id);
-
-  res.json({ ok: true });
 });
 
-app.post('/api/auth/login', authLimiter, (req, res) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid email or password.' });
-    return;
+app.post('/api/auth/login', authLimiter, async (req, res, next) => {
+  try {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { email, password } = parsed.data;
+    const rows = (await sql`
+      SELECT id, email, name, password_hash, role FROM users WHERE email = ${email} LIMIT 1
+    `) as Array<{ id: string; email: string; name: string; password_hash: string; role: string }>;
+
+    const userRow = rows[0];
+    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const session = await createSession(userRow.id);
+    setSessionCookie(res, session.rawToken, session.expiresAt);
+
+    res.json({
+      user: {
+        id: userRow.id,
+        email: userRow.email,
+        name: userRow.name || '',
+        role: userRow.role === 'admin' ? 'admin' : 'user',
+      },
+      data: await loadUserFinanceData(userRow.id),
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const { email, password } = parsed.data;
-  const userRow = db
-    .prepare('SELECT id, email, name, password_hash, role FROM users WHERE email = ?')
-    .get(email) as
-    | { id: string; email: string; name: string; password_hash: string; role: string }
-    | undefined;
-
-  if (!userRow || !verifyPassword(password, userRow.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
-
-  const session = createSession(userRow.id);
-  setSessionCookie(res, session.rawToken, session.expiresAt);
-
-  res.json({
-    user: {
-      id: userRow.id,
-      email: userRow.email,
-      name: userRow.name || '',
-      role: userRow.role === 'admin' ? 'admin' : 'user',
-    },
-    data: loadUserFinanceData(userRow.id),
-  });
 });
 
-app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
-  if (req.sessionTokenHash) {
-    deleteSessionByTokenHash(req.sessionTokenHash);
+app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (req.sessionTokenHash) {
+      await deleteSessionByTokenHash(req.sessionTokenHash);
+    }
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-  clearSessionCookie(res);
-  res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-  const user = req.user!;
-  res.json({
-    user: { id: user.id, email: user.email, name: user.name, role: user.role },
-    data: loadUserFinanceData(user.id),
-  });
-});
-
-app.patch('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = profileSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid name.' });
-    return;
+app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const user = req.user!;
+    res.json({
+      user: { id: user.id, email: user.email, name: user.name, role: user.role },
+      data: await loadUserFinanceData(user.id),
+    });
+  } catch (err) {
+    next(err);
   }
-  const cleanName = parsed.data.name.trim();
-  db.prepare('UPDATE users SET name = ? WHERE id = ?').run(cleanName, req.user!.id);
-  res.json({
-    id: req.user!.id,
-    email: req.user!.email,
-    name: cleanName,
-    role: req.user!.role,
-  });
 });
 
-// --- Finance Data Routes (All Require Auth & Enforce user_id Isolation) ---
-app.get('/api/data', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json(loadUserFinanceData(req.user!.id));
+app.patch('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = profileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid name.' });
+      return;
+    }
+    const sql = getSql();
+    const cleanName = parsed.data.name.trim();
+    await sql`UPDATE users SET name = ${cleanName} WHERE id = ${req.user!.id}`;
+    res.json({
+      id: req.user!.id,
+      email: req.user!.email,
+      name: cleanName,
+      role: req.user!.role,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Finance Data Routes ---
+app.get('/api/data', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(await loadUserFinanceData(req.user!.id));
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Accounts
-app.post('/api/accounts', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = accountSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid account.' });
-    return;
+app.post('/api/accounts', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = accountSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid account.' });
+      return;
+    }
+
+    const sql = getSql();
+    const id = `acc_${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    const { name, type, startingBalance } = parsed.data;
+
+    await sql`
+      INSERT INTO accounts (id, user_id, name, type, starting_balance, created_at)
+      VALUES (${id}, ${req.user!.id}, ${name}, ${type}, ${startingBalance}, ${createdAt})
+    `;
+
+    res.status(201).json({ id, name, type, startingBalance, createdAt });
+  } catch (err) {
+    next(err);
   }
-
-  const id = `acc_${crypto.randomUUID()}`;
-  const createdAt = new Date().toISOString();
-  const { name, type, startingBalance } = parsed.data;
-
-  db.prepare(
-    'INSERT INTO accounts (id, user_id, name, type, starting_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(id, req.user!.id, name, type, startingBalance, createdAt);
-
-  res.status(201).json({ id, name, type, startingBalance, createdAt });
 });
 
-app.put('/api/accounts/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = accountSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid account.' });
-    return;
+app.put('/api/accounts/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = accountSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid account.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { name, type, startingBalance } = parsed.data;
+    const rows = await sql`
+      UPDATE accounts
+      SET name = ${name}, type = ${type}, starting_balance = ${startingBalance}
+      WHERE id = ${req.params.id} AND user_id = ${req.user!.id}
+      RETURNING id
+    `;
+
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    res.json({ id: req.params.id, name, type, startingBalance });
+  } catch (err) {
+    next(err);
   }
-
-  const { name, type, startingBalance } = parsed.data;
-  const result = db
-    .prepare(
-      'UPDATE accounts SET name = ?, type = ?, starting_balance = ? WHERE id = ? AND user_id = ?'
-    )
-    .run(name, type, startingBalance, req.params.id, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
-  }
-
-  res.json({ id: req.params.id, name, type, startingBalance });
 });
 
-app.delete('/api/accounts/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const result = db
-    .prepare('DELETE FROM accounts WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
+app.delete('/api/accounts/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const sql = getSql();
+    const rows = await sql`
+      DELETE FROM accounts WHERE id = ${req.params.id} AND user_id = ${req.user!.id} RETURNING id
+    `;
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-
-  res.json({ ok: true });
 });
 
 // Categories
-app.post('/api/categories', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = categorySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid category.' });
-    return;
+app.post('/api/categories', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = categorySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid category.' });
+      return;
+    }
+
+    const sql = getSql();
+    const { name, type } = parsed.data;
+    const existing = (await sql`
+      SELECT id, name, type FROM categories
+      WHERE user_id = ${req.user!.id} AND lower(name) = lower(${name}) AND type = ${type}
+      LIMIT 1
+    `) as Array<{ id: string; name: string; type: string }>;
+
+    if (existing.length > 0) {
+      res.json(existing[0]);
+      return;
+    }
+
+    const id = `cat_${crypto.randomUUID()}`;
+    await sql`
+      INSERT INTO categories (id, user_id, name, type)
+      VALUES (${id}, ${req.user!.id}, ${name}, ${type})
+    `;
+
+    res.status(201).json({ id, name, type });
+  } catch (err) {
+    next(err);
   }
-
-  const { name, type } = parsed.data;
-  const existing = db
-    .prepare(
-      'SELECT id, name, type FROM categories WHERE user_id = ? AND lower(name) = lower(?) AND type = ?'
-    )
-    .get(req.user!.id, name, type) as { id: string; name: string; type: string } | undefined;
-
-  if (existing) {
-    res.json(existing);
-    return;
-  }
-
-  const id = `cat_${crypto.randomUUID()}`;
-  db.prepare('INSERT INTO categories (id, user_id, name, type) VALUES (?, ?, ?, ?)').run(
-    id,
-    req.user!.id,
-    name,
-    type
-  );
-
-  res.status(201).json({ id, name, type });
 });
 
-app.put('/api/categories/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = categoryRenameSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid category name.' });
-    return;
+app.put('/api/categories/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = categoryRenameSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid category name.' });
+      return;
+    }
+
+    const sql = getSql();
+    const rows = await sql`
+      UPDATE categories SET name = ${parsed.data.name}
+      WHERE id = ${req.params.id} AND user_id = ${req.user!.id}
+      RETURNING id
+    `;
+
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Category not found.' });
+      return;
+    }
+
+    res.json({ id: req.params.id, name: parsed.data.name });
+  } catch (err) {
+    next(err);
   }
-
-  const result = db
-    .prepare('UPDATE categories SET name = ? WHERE id = ? AND user_id = ?')
-    .run(parsed.data.name, req.params.id, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Category not found.' });
-    return;
-  }
-
-  res.json({ id: req.params.id, name: parsed.data.name });
 });
 
-app.delete('/api/categories/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const result = db
-    .prepare('DELETE FROM categories WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Category not found.' });
-    return;
+app.delete('/api/categories/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const sql = getSql();
+    const rows = await sql`
+      DELETE FROM categories WHERE id = ${req.params.id} AND user_id = ${req.user!.id} RETURNING id
+    `;
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Category not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-
-  res.json({ ok: true });
 });
 
-// Helper to verify foreign ownership
-function verifyOwnership(
+async function verifyOwnership(
   userId: string,
   accountId: string,
   toAccountId?: string,
   categoryId?: string
-): string | null {
-  const acc = db
-    .prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?')
-    .get(accountId, userId);
-  if (!acc) return 'Selected account does not exist.';
+): Promise<string | null> {
+  const sql = getSql();
+  const acc = await sql`
+    SELECT id FROM accounts WHERE id = ${accountId} AND user_id = ${userId} LIMIT 1
+  `;
+  if (acc.length === 0) return 'Selected account does not exist.';
 
   if (toAccountId) {
     if (toAccountId === accountId) return 'Source and destination accounts must differ.';
-    const toAcc = db
-      .prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?')
-      .get(toAccountId, userId);
-    if (!toAcc) return 'Destination account does not exist.';
+    const toAcc = await sql`
+      SELECT id FROM accounts WHERE id = ${toAccountId} AND user_id = ${userId} LIMIT 1
+    `;
+    if (toAcc.length === 0) return 'Destination account does not exist.';
   }
 
   if (categoryId) {
-    const cat = db
-      .prepare('SELECT id FROM categories WHERE id = ? AND user_id = ?')
-      .get(categoryId, userId);
-    if (!cat) return 'Selected category does not exist.';
+    const cat = await sql`
+      SELECT id FROM categories WHERE id = ${categoryId} AND user_id = ${userId} LIMIT 1
+    `;
+    if (cat.length === 0) return 'Selected category does not exist.';
   }
 
   return null;
 }
 
 // Transactions
-app.post('/api/transactions', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = transactionSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid transaction.' });
-    return;
-  }
+app.post('/api/transactions', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = transactionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid transaction.' });
+      return;
+    }
 
-  const { type, amount, date, accountId, toAccountId, categoryId, note } = parsed.data;
-  if (type === 'transfer' && !toAccountId) {
-    res.status(400).json({ error: 'Transfer requires a destination account.' });
-    return;
-  }
+    const { type, amount, date, accountId, toAccountId, categoryId, note } = parsed.data;
+    if (type === 'transfer' && !toAccountId) {
+      res.status(400).json({ error: 'Transfer requires a destination account.' });
+      return;
+    }
 
-  const normalizedTo = type === 'transfer' ? toAccountId : undefined;
-  const normalizedCat = type === 'transfer' ? undefined : categoryId;
+    const normalizedTo = type === 'transfer' ? toAccountId : undefined;
+    const normalizedCat = type === 'transfer' ? undefined : categoryId;
 
-  const ownershipError = verifyOwnership(req.user!.id, accountId, normalizedTo, normalizedCat);
-  if (ownershipError) {
-    res.status(400).json({ error: ownershipError });
-    return;
-  }
+    const ownershipError = await verifyOwnership(req.user!.id, accountId, normalizedTo, normalizedCat);
+    if (ownershipError) {
+      res.status(400).json({ error: ownershipError });
+      return;
+    }
 
-  const id = `tx_${crypto.randomUUID()}`;
-  const createdAt = new Date().toISOString();
+    const sql = getSql();
+    const id = `tx_${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO transactions (id, user_id, type, amount, date, account_id, to_account_id, category_id, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    req.user!.id,
-    type,
-    amount,
-    date,
-    accountId,
-    normalizedTo ?? null,
-    normalizedCat ?? null,
-    note || null,
-    createdAt
-  );
+    await sql`
+      INSERT INTO transactions (id, user_id, type, amount, date, account_id, to_account_id, category_id, note, created_at)
+      VALUES (${id}, ${req.user!.id}, ${type}, ${amount}, ${date}, ${accountId}, ${normalizedTo ?? null}, ${normalizedCat ?? null}, ${note || null}, ${createdAt})
+    `;
 
-  res.status(201).json({
-    id,
-    type,
-    amount,
-    date,
-    accountId,
-    toAccountId: normalizedTo,
-    categoryId: normalizedCat,
-    note: note || undefined,
-    createdAt,
-  });
-});
-
-app.put('/api/transactions/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = transactionSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid transaction.' });
-    return;
-  }
-
-  const { type, amount, date, accountId, toAccountId, categoryId, note } = parsed.data;
-  if (type === 'transfer' && !toAccountId) {
-    res.status(400).json({ error: 'Transfer requires a destination account.' });
-    return;
-  }
-
-  const normalizedTo = type === 'transfer' ? toAccountId : undefined;
-  const normalizedCat = type === 'transfer' ? undefined : categoryId;
-
-  const ownershipError = verifyOwnership(req.user!.id, accountId, normalizedTo, normalizedCat);
-  if (ownershipError) {
-    res.status(400).json({ error: ownershipError });
-    return;
-  }
-
-  const result = db
-    .prepare(
-      `UPDATE transactions
-       SET type = ?, amount = ?, date = ?, account_id = ?, to_account_id = ?, category_id = ?, note = ?
-       WHERE id = ? AND user_id = ?`
-    )
-    .run(
+    res.status(201).json({
+      id,
       type,
       amount,
       date,
       accountId,
-      normalizedTo ?? null,
-      normalizedCat ?? null,
-      note || null,
-      req.params.id,
-      req.user!.id
-    );
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Transaction not found.' });
-    return;
+      toAccountId: normalizedTo,
+      categoryId: normalizedCat,
+      note: note || undefined,
+      createdAt,
+    });
+  } catch (err) {
+    next(err);
   }
-
-  res.json({
-    id: req.params.id,
-    type,
-    amount,
-    date,
-    accountId,
-    toAccountId: normalizedTo,
-    categoryId: normalizedCat,
-    note: note || undefined,
-  });
 });
 
-app.delete('/api/transactions/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const result = db
-    .prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user!.id);
+app.put('/api/transactions/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = transactionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid transaction.' });
+      return;
+    }
 
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Transaction not found.' });
-    return;
+    const { type, amount, date, accountId, toAccountId, categoryId, note } = parsed.data;
+    if (type === 'transfer' && !toAccountId) {
+      res.status(400).json({ error: 'Transfer requires a destination account.' });
+      return;
+    }
+
+    const normalizedTo = type === 'transfer' ? toAccountId : undefined;
+    const normalizedCat = type === 'transfer' ? undefined : categoryId;
+
+    const ownershipError = await verifyOwnership(req.user!.id, accountId, normalizedTo, normalizedCat);
+    if (ownershipError) {
+      res.status(400).json({ error: ownershipError });
+      return;
+    }
+
+    const sql = getSql();
+    const rows = await sql`
+      UPDATE transactions
+      SET type = ${type},
+          amount = ${amount},
+          date = ${date},
+          account_id = ${accountId},
+          to_account_id = ${normalizedTo ?? null},
+          category_id = ${normalizedCat ?? null},
+          note = ${note || null}
+      WHERE id = ${req.params.id} AND user_id = ${req.user!.id}
+      RETURNING id
+    `;
+
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Transaction not found.' });
+      return;
+    }
+
+    res.json({
+      id: req.params.id,
+      type,
+      amount,
+      date,
+      accountId,
+      toAccountId: normalizedTo,
+      categoryId: normalizedCat,
+      note: note || undefined,
+    });
+  } catch (err) {
+    next(err);
   }
+});
 
-  res.json({ ok: true });
+app.delete('/api/transactions/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const sql = getSql();
+    const rows = await sql`
+      DELETE FROM transactions WHERE id = ${req.params.id} AND user_id = ${req.user!.id} RETURNING id
+    `;
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Transaction not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Settings
-app.patch('/api/settings', requireAuth, (req: AuthenticatedRequest, res) => {
-  const parsed = settingsSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid settings.' });
-    return;
-  }
-
-  const { currencySymbol } = parsed.data;
-  if (currencySymbol !== undefined) {
-    db.prepare('UPDATE users SET currency_symbol = ? WHERE id = ?').run(
-      currencySymbol,
-      req.user!.id
-    );
-  }
-
-  res.json(loadUserFinanceData(req.user!.id).settings);
-});
-
-// --- Admin Routes (Strictly Require Admin Role) ---
-app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
-  const users = db
-    .prepare(
-      `SELECT
-         u.id,
-         u.email,
-         u.name,
-         u.role,
-         u.email_verified,
-         u.currency_symbol,
-         u.created_at,
-         (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS account_count,
-         (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id) AS transaction_count
-       FROM users u
-       ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.created_at DESC`
-    )
-    .all() as Array<{
-    id: string;
-    email: string;
-    name: string;
-    role: string;
-    email_verified: number;
-    currency_symbol: string;
-    created_at: string;
-    account_count: number;
-    transaction_count: number;
-  }>;
-
-  const statsRow = db
-    .prepare(
-      `SELECT
-         (SELECT COUNT(*) FROM users) AS total_users,
-         (SELECT COUNT(*) FROM accounts) AS total_accounts,
-         (SELECT COUNT(*) FROM transactions) AS total_transactions,
-         (SELECT COUNT(*) FROM sessions WHERE expires_at > ?) AS active_sessions`
-    )
-    .get(new Date().toISOString()) as {
-    total_users: number;
-    total_accounts: number;
-    total_transactions: number;
-    active_sessions: number;
-  };
-
-  res.json({
-    stats: {
-      totalUsers: statsRow.total_users,
-      totalAccounts: statsRow.total_accounts,
-      totalTransactions: statsRow.total_transactions,
-      activeSessions: statsRow.active_sessions,
-      smtpConfigured: isSmtpConfigured,
-    },
-    users: users.map((u) => ({
-      id: u.id,
-      email: u.email,
-      name: u.name || '',
-      role: u.role === 'admin' ? 'admin' : 'user',
-      emailVerified: Boolean(u.email_verified),
-      currencySymbol: u.currency_symbol || '$',
-      createdAt: u.created_at,
-      accountCount: u.account_count,
-      transactionCount: u.transaction_count,
-    })),
-  });
-});
-
-// Update any user's display name (Admin only)
-app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
-  const parsed = profileSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid name.' });
-    return;
-  }
-
-  const cleanName = parsed.data.name.trim();
-  const result = db
-    .prepare('UPDATE users SET name = ? WHERE id = ?')
-    .run(cleanName, req.params.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-
-  res.json({ id: req.params.id, name: cleanName });
-});
-
-// Delete a user (cannot delete self or other admins)
-app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
-  const targetId = req.params.id;
-  if (targetId === req.user!.id) {
-    res.status(400).json({ error: 'Cannot delete your own admin account.' });
-    return;
-  }
-
-  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(targetId) as
-    | { id: string; role: string }
-    | undefined;
-  if (!target) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-  if (target.role === 'admin') {
-    res.status(400).json({ error: 'Cannot delete an admin account.' });
-    return;
-  }
-
-  db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
-  res.json({ ok: true });
-});
-
-// Clear a specific user's ledger data
-app.delete('/api/admin/users/:id/data', requireAuth, requireAdmin, (req, res) => {
-  const targetId = req.params.id;
-  const target = db.prepare('SELECT id FROM users WHERE id = ?').get(targetId);
-  if (!target) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-
-  db.exec('BEGIN');
+app.patch('/api/settings', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
-    db.prepare('DELETE FROM transactions WHERE user_id = ?').run(targetId);
-    db.prepare('DELETE FROM categories WHERE user_id = ?').run(targetId);
-    db.prepare('DELETE FROM accounts WHERE user_id = ?').run(targetId);
-    db.exec('COMMIT');
-  } catch {
-    db.exec('ROLLBACK');
-    res.status(500).json({ error: 'Failed to clear user data.' });
-    return;
-  }
-
-  res.json({ ok: true });
-});
-
-// Export a specific user's full JSON data
-app.get('/api/admin/users/:id/export', requireAuth, requireAdmin, (req, res) => {
-  const targetId = req.params.id;
-  const target = db.prepare('SELECT id, email FROM users WHERE id = ?').get(targetId) as
-    | { id: string; email: string }
-    | undefined;
-  if (!target) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-  res.json({
-    email: target.email,
-    data: loadUserFinanceData(target.id),
-  });
-});
-
-// Admin bulk import into admin's ledger
-app.put('/api/admin/data/import', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
-  const parsed = importDataSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid import payload.' });
-    return;
-  }
-
-  const userId = req.user!.id;
-  const { accounts, categories, transactions, settings } = parsed.data;
-
-  const accIdMap = new Map<string, string>();
-  const catIdMap = new Map<string, string>();
-
-  db.exec('BEGIN');
-  try {
-    db.prepare('DELETE FROM transactions WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM categories WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM accounts WHERE user_id = ?').run(userId);
-
-    const insertAcc = db.prepare(
-      'INSERT INTO accounts (id, user_id, name, type, starting_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-    for (const acc of accounts) {
-      const freshId = `acc_${crypto.randomUUID()}`;
-      accIdMap.set(acc.id, freshId);
-      insertAcc.run(
-        freshId,
-        userId,
-        acc.name,
-        acc.type,
-        acc.startingBalance,
-        acc.createdAt || new Date().toISOString()
-      );
+    const parsed = settingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid settings.' });
+      return;
     }
 
-    const insertCat = db.prepare(
-      'INSERT INTO categories (id, user_id, name, type) VALUES (?, ?, ?, ?)'
-    );
-    for (const cat of categories) {
-      const freshId = `cat_${crypto.randomUUID()}`;
-      catIdMap.set(cat.id, freshId);
-      insertCat.run(freshId, userId, cat.name, cat.type);
+    const sql = getSql();
+    const { currencySymbol } = parsed.data;
+    if (currencySymbol !== undefined) {
+      await sql`UPDATE users SET currency_symbol = ${currencySymbol} WHERE id = ${req.user!.id}`;
     }
 
-    const insertTx = db.prepare(
-      `INSERT INTO transactions (id, user_id, type, amount, date, account_id, to_account_id, category_id, note, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    for (const tx of transactions) {
-      const mappedAcc = accIdMap.get(tx.accountId);
-      if (!mappedAcc) continue;
-      const mappedTo =
-        tx.type === 'transfer' && tx.toAccountId ? accIdMap.get(tx.toAccountId) : undefined;
-      if (tx.type === 'transfer' && (!mappedTo || mappedTo === mappedAcc)) continue;
-      const mappedCat =
-        tx.type !== 'transfer' && tx.categoryId ? catIdMap.get(tx.categoryId) : undefined;
-
-      insertTx.run(
-        `tx_${crypto.randomUUID()}`,
-        userId,
-        tx.type,
-        tx.amount,
-        tx.date,
-        mappedAcc,
-        mappedTo ?? null,
-        mappedCat ?? null,
-        tx.note ?? null,
-        tx.createdAt || new Date().toISOString()
-      );
-    }
-
-    if (settings?.currencySymbol) {
-      db.prepare('UPDATE users SET currency_symbol = ? WHERE id = ?').run(
-        settings.currencySymbol,
-        userId
-      );
-    }
-
-    db.exec('COMMIT');
+    res.json((await loadUserFinanceData(req.user!.id)).settings);
   } catch (err) {
-    db.exec('ROLLBACK');
-    console.error('Import failed:', err);
-    res.status(500).json({ error: 'Failed to import data.' });
-    return;
+    next(err);
   }
-
-  res.json(loadUserFinanceData(userId));
 });
 
-// Admin clear own ledger data
-app.delete('/api/admin/data', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
-  const userId = req.user!.id;
-  db.exec('BEGIN');
+// --- Admin Routes ---
+app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res, next) => {
   try {
-    db.prepare('DELETE FROM transactions WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM categories WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM accounts WHERE user_id = ?').run(userId);
-    db.exec('COMMIT');
-  } catch {
-    db.exec('ROLLBACK');
-    res.status(500).json({ error: 'Failed to clear data.' });
-    return;
+    const sql = getSql();
+    const nowIso = new Date().toISOString();
+
+    const [users, statsRows] = await Promise.all([
+      sql`
+        SELECT
+          u.id,
+          u.email,
+          u.name,
+          u.role,
+          u.email_verified,
+          u.currency_symbol,
+          u.created_at,
+          (SELECT COUNT(*)::int FROM accounts a WHERE a.user_id = u.id) AS account_count,
+          (SELECT COUNT(*)::int FROM transactions t WHERE t.user_id = u.id) AS transaction_count
+        FROM users u
+        ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.created_at DESC
+      `,
+      sql`
+        SELECT
+          (SELECT COUNT(*)::int FROM users) AS total_users,
+          (SELECT COUNT(*)::int FROM accounts) AS total_accounts,
+          (SELECT COUNT(*)::int FROM transactions) AS total_transactions,
+          (SELECT COUNT(*)::int FROM sessions WHERE expires_at > ${nowIso}) AS active_sessions
+      `,
+    ]);
+
+    const statsRow = statsRows[0] as {
+      total_users: number;
+      total_accounts: number;
+      total_transactions: number;
+      active_sessions: number;
+    };
+
+    res.json({
+      stats: {
+        totalUsers: Number(statsRow.total_users),
+        totalAccounts: Number(statsRow.total_accounts),
+        totalTransactions: Number(statsRow.total_transactions),
+        activeSessions: Number(statsRow.active_sessions),
+        smtpConfigured: isSmtpConfigured,
+      },
+      users: (
+        users as Array<{
+          id: string;
+          email: string;
+          name: string;
+          role: string;
+          email_verified: number;
+          currency_symbol: string;
+          created_at: string;
+          account_count: number;
+          transaction_count: number;
+        }>
+      ).map((u) => ({
+        id: u.id,
+        email: u.email,
+        name: u.name || '',
+        role: u.role === 'admin' ? 'admin' : 'user',
+        emailVerified: Boolean(u.email_verified),
+        currencySymbol: u.currency_symbol || '$',
+        createdAt: u.created_at,
+        accountCount: Number(u.account_count),
+        transactionCount: Number(u.transaction_count),
+      })),
+    });
+  } catch (err) {
+    next(err);
   }
-  res.json(loadUserFinanceData(userId));
 });
 
-// Serve built frontend in production
-const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
-  app.get('/{*splat}', (_req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'));
+app.patch('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const parsed = profileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid name.' });
+      return;
+    }
+
+    const sql = getSql();
+    const cleanName = parsed.data.name.trim();
+    const rows = await sql`
+      UPDATE users SET name = ${cleanName} WHERE id = ${req.params.id} RETURNING id
+    `;
+
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    res.json({ id: req.params.id, name: cleanName });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete(
+  '/api/admin/users/:id',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const targetId = req.params.id;
+      if (targetId === req.user!.id) {
+        res.status(400).json({ error: 'Cannot delete your own admin account.' });
+        return;
+      }
+
+      const sql = getSql();
+      const targetRows = (await sql`
+        SELECT id, role FROM users WHERE id = ${targetId} LIMIT 1
+      `) as Array<{ id: string; role: string }>;
+
+      if (targetRows.length === 0) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      if (targetRows[0].role === 'admin') {
+        res.status(400).json({ error: 'Cannot delete an admin account.' });
+        return;
+      }
+
+      await sql`DELETE FROM users WHERE id = ${targetId}`;
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.delete('/api/admin/users/:id/data', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const sql = getSql();
+    const targetId = req.params.id;
+    const target = await sql`SELECT id FROM users WHERE id = ${targetId} LIMIT 1`;
+    if (target.length === 0) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    await sql.transaction([
+      sql`DELETE FROM transactions WHERE user_id = ${targetId}`,
+      sql`DELETE FROM categories WHERE user_id = ${targetId}`,
+      sql`DELETE FROM accounts WHERE user_id = ${targetId}`,
+    ]);
+
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/admin/users/:id/export', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const sql = getSql();
+    const targetId = req.params.id;
+    const rows = (await sql`SELECT id, email FROM users WHERE id = ${targetId} LIMIT 1`) as Array<{
+      id: string;
+      email: string;
+    }>;
+
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    res.json({
+      email: rows[0].email,
+      data: await loadUserFinanceData(rows[0].id),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put(
+  '/api/admin/data/import',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const parsed = importDataSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid import payload.' });
+        return;
+      }
+
+      const sql = getSql();
+      const userId = req.user!.id;
+      const { accounts, categories, transactions, settings } = parsed.data;
+
+      const accIdMap = new Map<string, string>();
+      const catIdMap = new Map<string, string>();
+
+      const queries = [
+        sql`DELETE FROM transactions WHERE user_id = ${userId}`,
+        sql`DELETE FROM categories WHERE user_id = ${userId}`,
+        sql`DELETE FROM accounts WHERE user_id = ${userId}`,
+      ];
+
+      for (const acc of accounts) {
+        const freshId = `acc_${crypto.randomUUID()}`;
+        accIdMap.set(acc.id, freshId);
+        queries.push(
+          sql`
+            INSERT INTO accounts (id, user_id, name, type, starting_balance, created_at)
+            VALUES (${freshId}, ${userId}, ${acc.name}, ${acc.type}, ${acc.startingBalance}, ${acc.createdAt || new Date().toISOString()})
+          `
+        );
+      }
+
+      for (const cat of categories) {
+        const freshId = `cat_${crypto.randomUUID()}`;
+        catIdMap.set(cat.id, freshId);
+        queries.push(
+          sql`
+            INSERT INTO categories (id, user_id, name, type)
+            VALUES (${freshId}, ${userId}, ${cat.name}, ${cat.type})
+          `
+        );
+      }
+
+      for (const tx of transactions) {
+        const mappedAcc = accIdMap.get(tx.accountId);
+        if (!mappedAcc) continue;
+        const mappedTo =
+          tx.type === 'transfer' && tx.toAccountId ? accIdMap.get(tx.toAccountId) : undefined;
+        if (tx.type === 'transfer' && (!mappedTo || mappedTo === mappedAcc)) continue;
+        const mappedCat =
+          tx.type !== 'transfer' && tx.categoryId ? catIdMap.get(tx.categoryId) : undefined;
+
+        queries.push(
+          sql`
+            INSERT INTO transactions (id, user_id, type, amount, date, account_id, to_account_id, category_id, note, created_at)
+            VALUES (${`tx_${crypto.randomUUID()}`}, ${userId}, ${tx.type}, ${tx.amount}, ${tx.date}, ${mappedAcc}, ${mappedTo ?? null}, ${mappedCat ?? null}, ${tx.note ?? null}, ${tx.createdAt || new Date().toISOString()})
+          `
+        );
+      }
+
+      if (settings?.currencySymbol) {
+        queries.push(
+          sql`UPDATE users SET currency_symbol = ${settings.currencySymbol} WHERE id = ${userId}`
+        );
+      }
+
+      await sql.transaction(queries);
+      res.json(await loadUserFinanceData(userId));
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/data',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const sql = getSql();
+      const userId = req.user!.id;
+      await sql.transaction([
+        sql`DELETE FROM transactions WHERE user_id = ${userId}`,
+        sql`DELETE FROM categories WHERE user_id = ${userId}`,
+        sql`DELETE FROM accounts WHERE user_id = ${userId}`,
+      ]);
+      res.json(await loadUserFinanceData(userId));
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Global JSON error handler for /api
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('API Error:', err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// Serve built frontend when running standalone Node server (not Vercel)
+if (!process.env.VERCEL) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, () => {
+    console.log(`Ledger server listening on http://localhost:${PORT}`);
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`Ledger server listening on http://localhost:${PORT}`);
-});
+export default app;

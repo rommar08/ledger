@@ -13,6 +13,9 @@ const transporter = isSmtpConfigured
       host: SMTP_HOST,
       port: SMTP_PORT,
       secure: SMTP_PORT === 465,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
       auth: {
         user: SMTP_USER,
         pass: SMTP_PASS,
