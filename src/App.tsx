@@ -55,7 +55,7 @@ export function App() {
     return (
       <AuthView
         onLogin={store.login}
-        onRegisterVerify={store.registerVerify}
+        onRegister={store.register}
       />
     );
   }

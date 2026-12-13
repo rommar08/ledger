@@ -14,15 +14,12 @@ import {
   deleteSessionByTokenHash,
   ensureAdminUser,
   hashPassword,
-  issueVerificationCode,
   requireAdmin,
   requireAuth,
   setSessionCookie,
-  verifyCode,
   verifyPassword,
 } from './auth.js';
 import { getConnectionString, getSql } from './db.js';
-import { isSmtpConfigured, sendVerificationEmail } from './mailer.js';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
@@ -116,32 +113,26 @@ const passwordSchema = z
   .string()
   .min(8, 'Password must be at least 8 characters.')
   .max(128, 'Password is too long.');
-const codeSchema = z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code.');
-const nameSchema = z.string().trim().max(80, 'Name is too long.');
+const nameSchema = z.string().trim().min(1, 'Name is required.').max(80, 'Name is too long.');
 
 const loginSchema = z.object({
   email: emailSchema,
   password: passwordSchema,
 });
 
-const registerVerifySchema = z.object({
+const registerSchema = z.object({
+  name: nameSchema,
   email: emailSchema,
   password: passwordSchema,
-  code: codeSchema,
-  name: nameSchema.optional(),
 });
 
 const profileSchema = z.object({
+  name: z.string().trim().max(80, 'Name is too long.'),
+});
+
+const forgotPasswordSchema = z.object({
+  email: emailSchema,
   name: nameSchema,
-});
-
-const forgotRequestSchema = z.object({
-  email: emailSchema,
-});
-
-const forgotVerifySchema = z.object({
-  email: emailSchema,
-  code: codeSchema,
   newPassword: passwordSchema,
 });
 
@@ -281,71 +272,36 @@ async function loadUserFinanceData(userId: string) {
 }
 
 // --- Auth Routes ---
-app.post('/api/auth/register/request-code', authLimiter, async (req, res, next) => {
+app.post('/api/auth/register', authLimiter, async (req, res, next) => {
   try {
-    const parsed = loginSchema.safeParse(req.body);
+    const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
       return;
     }
 
     const sql = getSql();
-    const { email } = parsed.data;
+    const { name, email, password } = parsed.data;
     const existing = await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`;
     if (existing.length > 0) {
       res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
-    }
-
-    const code = await issueVerificationCode(email, 'register');
-    const result = await sendVerificationEmail(email, code, 'register');
-    res.json({
-      ok: true,
-      deliveredViaSmtp: result.deliveredViaSmtp,
-      ...(!IS_PROD && !result.deliveredViaSmtp ? { devCode: code } : {}),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-app.post('/api/auth/register/verify', authLimiter, async (req, res, next) => {
-  try {
-    const parsed = registerVerifySchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
-      return;
-    }
-
-    const sql = getSql();
-    const { email, password, code, name } = parsed.data;
-    const existing = await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`;
-    if (existing.length > 0) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
-    }
-
-    const check = await verifyCode(email, 'register', code);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
       return;
     }
 
     const userId = `usr_${crypto.randomUUID()}`;
     const passwordHash = hashPassword(password);
     const createdAt = new Date().toISOString();
-    const displayName = name?.trim() ?? '';
 
     await sql`
       INSERT INTO users (id, email, name, password_hash, role, email_verified, currency_symbol, theme, created_at)
-      VALUES (${userId}, ${email}, ${displayName}, ${passwordHash}, 'user', 1, '$', 'dark', ${createdAt})
+      VALUES (${userId}, ${email}, ${name}, ${passwordHash}, 'user', 1, '$', 'dark', ${createdAt})
     `;
 
     const session = await createSession(userId);
     setSessionCookie(res, session.rawToken, session.expiresAt);
 
     res.status(201).json({
-      user: { id: userId, email, name: displayName, role: 'user' },
+      user: { id: userId, email, name, role: 'user' },
       data: await loadUserFinanceData(userId),
     });
   } catch (err) {
@@ -353,57 +309,32 @@ app.post('/api/auth/register/verify', authLimiter, async (req, res, next) => {
   }
 });
 
-app.post('/api/auth/forgot-password/request-code', authLimiter, async (req, res, next) => {
+app.post('/api/auth/forgot-password', authLimiter, async (req, res, next) => {
   try {
-    const parsed = forgotRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Enter a valid email.' });
-      return;
-    }
-
-    const sql = getSql();
-    const { email } = parsed.data;
-    const rows = await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`;
-
-    if (rows.length === 0) {
-      res.json({ ok: true, deliveredViaSmtp: isSmtpConfigured });
-      return;
-    }
-
-    const code = await issueVerificationCode(email, 'reset');
-    const result = await sendVerificationEmail(email, code, 'reset');
-    res.json({
-      ok: true,
-      deliveredViaSmtp: result.deliveredViaSmtp,
-      ...(!IS_PROD && !result.deliveredViaSmtp ? { devCode: code } : {}),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-app.post('/api/auth/forgot-password/verify', authLimiter, async (req, res, next) => {
-  try {
-    const parsed = forgotVerifySchema.safeParse(req.body);
+    const parsed = forgotPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' });
       return;
     }
 
     const sql = getSql();
-    const { email, code, newPassword } = parsed.data;
-    const rows = (await sql`SELECT id FROM users WHERE email = ${email} LIMIT 1`) as Array<{
-      id: string;
-    }>;
+    const { email, name, newPassword } = parsed.data;
+    const rows = (await sql`
+      SELECT id, name FROM users WHERE email = ${email} LIMIT 1
+    `) as Array<{ id: string; name: string }>;
 
-    const check = await verifyCode(email, 'reset', code);
-    if (rows.length === 0 || !check.ok) {
-      res.status(400).json({ error: !check.ok ? check.error : 'Verification code is invalid.' });
+    const userRow = rows[0];
+    if (
+      !userRow ||
+      !userRow.name.trim() ||
+      userRow.name.trim().toLowerCase() !== name.trim().toLowerCase()
+    ) {
+      res.status(400).json({ error: 'Email or account name does not match.' });
       return;
     }
 
-    await sql`UPDATE users SET password_hash = ${hashPassword(newPassword)} WHERE id = ${rows[0].id}`;
-    await deleteAllUserSessions(rows[0].id);
+    await sql`UPDATE users SET password_hash = ${hashPassword(newPassword)} WHERE id = ${userRow.id}`;
+    await deleteAllUserSessions(userRow.id);
 
     res.json({ ok: true });
   } catch (err) {
@@ -863,7 +794,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res, next
         totalAccounts: Number(statsRow.total_accounts),
         totalTransactions: Number(statsRow.total_transactions),
         activeSessions: Number(statsRow.active_sessions),
-        smtpConfigured: isSmtpConfigured,
+        smtpConfigured: false,
       },
       users: (
         users as Array<{

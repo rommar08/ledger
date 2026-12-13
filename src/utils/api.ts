@@ -43,19 +43,10 @@ export const api = {
   // Auth
   me: () => request<{ user: AuthUser; data: FinanceData }>('/api/auth/me'),
 
-  requestRegisterCode: (email: string, password: string) =>
-    request<{ ok: boolean; deliveredViaSmtp: boolean; devCode?: string }>(
-      '/api/auth/register/request-code',
-      {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
-      }
-    ),
-
-  verifyRegister: (email: string, password: string, code: string, name?: string) =>
-    request<{ user: AuthUser; data: FinanceData }>('/api/auth/register/verify', {
+  register: (name: string, email: string, password: string) =>
+    request<{ user: AuthUser; data: FinanceData }>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ email, password, code, name }),
+      body: JSON.stringify({ name, email, password }),
     }),
 
   updateProfile: (name: string) =>
@@ -64,19 +55,10 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
 
-  requestForgotPasswordCode: (email: string) =>
-    request<{ ok: boolean; deliveredViaSmtp: boolean; devCode?: string }>(
-      '/api/auth/forgot-password/request-code',
-      {
-        method: 'POST',
-        body: JSON.stringify({ email }),
-      }
-    ),
-
-  verifyForgotPassword: (email: string, code: string, newPassword: string) =>
-    request<{ ok: boolean }>('/api/auth/forgot-password/verify', {
+  forgotPassword: (email: string, name: string, newPassword: string) =>
+    request<{ ok: boolean }>('/api/auth/forgot-password', {
       method: 'POST',
-      body: JSON.stringify({ email, code, newPassword }),
+      body: JSON.stringify({ email, name, newPassword }),
     }),
 
   login: (email: string, password: string) =>

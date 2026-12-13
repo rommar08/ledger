@@ -79,15 +79,12 @@ export function useFinanceStore() {
     setAuthStatus('authenticated');
   }, []);
 
-  const registerVerify = useCallback(
-    async (email: string, password: string, code: string, name?: string) => {
-      const res = await api.verifyRegister(email, password, code, name);
-      setUser(res.user);
-      setData(res.data);
-      setAuthStatus('authenticated');
-    },
-    []
-  );
+  const register = useCallback(async (name: string, email: string, password: string) => {
+    const res = await api.register(name, email, password);
+    setUser(res.user);
+    setData(res.data);
+    setAuthStatus('authenticated');
+  }, []);
 
   const updateProfileName = useCallback(
     async (name: string) => {
@@ -452,7 +449,7 @@ export function useFinanceStore() {
     authStatus,
     user,
     login,
-    registerVerify,
+    register,
     updateProfileName,
     logout,
     data,

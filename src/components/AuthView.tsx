@@ -3,35 +3,27 @@ import { api } from '../utils/api';
 
 interface AuthViewProps {
   onLogin: (email: string, password: string) => Promise<void>;
-  onRegisterVerify: (email: string, password: string, code: string, name?: string) => Promise<void>;
+  onRegister: (name: string, email: string, password: string) => Promise<void>;
 }
 
 type AuthMode = 'login' | 'register' | 'forgot';
 
-export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
+export function AuthView({ onLogin, onRegister }: AuthViewProps) {
   const [mode, setMode] = useState<AuthMode>('login');
-  const [step, setStep] = useState<'form' | 'verify'>('form');
-
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [code, setCode] = useState('');
-
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
-  const [devCode, setDevCode] = useState<string | null>(null);
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
-    setStep('form');
     setPassword('');
     setConfirmPassword('');
-    setCode('');
     setError('');
     setInfo('');
-    setDevCode(null);
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -53,13 +45,17 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
     }
   };
 
-  const handleRegisterRequestCode = async (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setInfo('');
-    setDevCode(null);
 
+    const trimmedName = name.trim();
     const trimmedEmail = email.trim();
+    if (!trimmedName) {
+      setError('Enter your name.');
+      return;
+    }
     if (!trimmedEmail) {
       setError('Enter your email address.');
       return;
@@ -75,70 +71,27 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
 
     setSubmitting(true);
     try {
-      const res = await api.requestRegisterCode(trimmedEmail, password);
-      setStep('verify');
-      setCode('');
-      setDevCode(res.devCode ?? null);
-      setInfo(`Verification code sent to ${trimmedEmail}.`);
+      await onRegister(trimmedName, trimmedEmail, password);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send verification code.');
+      setError(err instanceof Error ? err.message : 'Could not create account.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleRegisterVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    if (!/^\d{6}$/.test(code.trim())) {
-      setError('Enter the 6-digit verification code.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await onRegisterVerify(email.trim(), password, code.trim(), name.trim() || undefined);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification failed.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleForgotRequestCode = async (e: React.FormEvent) => {
+  const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setInfo('');
-    setDevCode(null);
 
     const trimmedEmail = email.trim();
+    const trimmedName = name.trim();
     if (!trimmedEmail) {
       setError('Enter your email address.');
       return;
     }
-
-    setSubmitting(true);
-    try {
-      const res = await api.requestForgotPasswordCode(trimmedEmail);
-      setStep('verify');
-      setCode('');
-      setPassword('');
-      setConfirmPassword('');
-      setDevCode(res.devCode ?? null);
-      setInfo(`If an account exists for ${trimmedEmail}, a 6-digit code has been sent.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send reset code.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleForgotVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-
-    if (!/^\d{6}$/.test(code.trim())) {
-      setError('Enter the 6-digit verification code.');
+    if (!trimmedName) {
+      setError('Enter your account name.');
       return;
     }
     if (password.length < 8) {
@@ -152,7 +105,7 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
 
     setSubmitting(true);
     try {
-      await api.verifyForgotPassword(email.trim(), code.trim(), password);
+      await api.forgotPassword(trimmedEmail, trimmedName, password);
       switchMode('login');
       setInfo('Password updated. Sign in with your new password.');
     } catch (err) {
@@ -177,16 +130,12 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
             {mode === 'login'
               ? 'Sign in'
               : mode === 'register'
-                ? step === 'verify'
-                  ? 'Verify email'
-                  : 'Create account'
-                : step === 'verify'
-                  ? 'Reset password'
-                  : 'Forgot password'}
+                ? 'Create account'
+                : 'Reset password'}
           </h1>
 
           {/* Mode Toggle for Login / Register */}
-          {mode !== 'forgot' && step === 'form' && (
+          {mode !== 'forgot' && (
             <div className="mb-5 grid grid-cols-2 gap-1 rounded-md border border-zinc-800 p-1">
               <button
                 type="button"
@@ -285,20 +234,24 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
             </form>
           )}
 
-          {/* Register Step 1: Name, Email & Password */}
-          {mode === 'register' && step === 'form' && (
-            <form onSubmit={handleRegisterRequestCode} className="space-y-4">
+          {/* Create Account Form */}
+          {mode === 'register' && (
+            <form onSubmit={handleRegisterSubmit} className="space-y-4">
               <div>
                 <label htmlFor="reg-name" className="mb-1.5 block text-xs font-medium text-zinc-400">
-                  Name <span className="font-normal text-zinc-500">(optional)</span>
+                  Name
                 </label>
                 <input
                   id="reg-name"
                   type="text"
                   autoComplete="name"
+                  required
                   maxLength={80}
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setError('');
+                  }}
                   placeholder="Your name"
                   className="w-full rounded-md border border-zinc-800 bg-transparent px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
                 />
@@ -374,84 +327,14 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
                 disabled={submitting}
                 className="w-full rounded-md bg-zinc-100 py-2 text-xs font-medium text-zinc-900 transition-colors hover:bg-zinc-200 disabled:opacity-50"
               >
-                {submitting ? 'Sending code...' : 'Send Verification Code'}
+                {submitting ? 'Creating account...' : 'Create Account'}
               </button>
             </form>
           )}
 
-          {/* Register Step 2: Enter 6-digit Code */}
-          {mode === 'register' && step === 'verify' && (
-            <form onSubmit={handleRegisterVerify} className="space-y-4">
-              {info && <p className="text-xs text-zinc-400">{info}</p>}
-
-              {devCode && (
-                <div className="rounded-md border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs text-zinc-300 tabular-nums">
-                  Local dev code: <span className="font-mono font-semibold text-zinc-100">{devCode}</span>
-                </div>
-              )}
-
-              <div>
-                <label htmlFor="reg-code" className="mb-1.5 block text-xs font-medium text-zinc-400">
-                  6-Digit Code
-                </label>
-                <input
-                  id="reg-code"
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  autoFocus
-                  required
-                  value={code}
-                  onChange={(e) => {
-                    setCode(e.target.value.replace(/\D/g, '').slice(0, 6));
-                    setError('');
-                  }}
-                  placeholder="000000"
-                  className="w-full rounded-md border border-zinc-800 bg-transparent px-3 py-2 text-center font-mono text-base tracking-[0.35em] text-zinc-100 tabular-nums placeholder:text-zinc-700 focus:border-zinc-500 focus:outline-none"
-                />
-              </div>
-
-              {error && (
-                <p className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
-                  {error}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full rounded-md bg-zinc-100 py-2 text-xs font-medium text-zinc-900 transition-colors hover:bg-zinc-200 disabled:opacity-50"
-              >
-                {submitting ? 'Verifying...' : 'Verify & Create Account'}
-              </button>
-
-              <div className="flex items-center justify-between pt-1 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStep('form');
-                    setError('');
-                    setDevCode(null);
-                  }}
-                  className="text-zinc-400 hover:text-zinc-200"
-                >
-                  Back
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={handleRegisterRequestCode}
-                  className="text-zinc-400 hover:text-zinc-200"
-                >
-                  Resend code
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* Forgot Password Step 1: Enter Email */}
-          {mode === 'forgot' && step === 'form' && (
-            <form onSubmit={handleForgotRequestCode} className="space-y-4">
+          {/* Forgot Password Form (Email + Account Name proof of ownership) */}
+          {mode === 'forgot' && (
+            <form onSubmit={handleForgotSubmit} className="space-y-4">
               <div>
                 <label htmlFor="forgot-email" className="mb-1.5 block text-xs font-medium text-zinc-400">
                   Email
@@ -472,59 +355,23 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
                 />
               </div>
 
-              {error && (
-                <p className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
-                  {error}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full rounded-md bg-zinc-100 py-2 text-xs font-medium text-zinc-900 transition-colors hover:bg-zinc-200 disabled:opacity-50"
-              >
-                {submitting ? 'Sending code...' : 'Send Reset Code'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => switchMode('login')}
-                className="w-full text-center text-xs text-zinc-400 hover:text-zinc-200"
-              >
-                Back to Sign In
-              </button>
-            </form>
-          )}
-
-          {/* Forgot Password Step 2: Code + New Password */}
-          {mode === 'forgot' && step === 'verify' && (
-            <form onSubmit={handleForgotVerify} className="space-y-4">
-              {info && <p className="text-xs text-zinc-400">{info}</p>}
-
-              {devCode && (
-                <div className="rounded-md border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs text-zinc-300 tabular-nums">
-                  Local dev code: <span className="font-mono font-semibold text-zinc-100">{devCode}</span>
-                </div>
-              )}
-
               <div>
-                <label htmlFor="reset-code" className="mb-1.5 block text-xs font-medium text-zinc-400">
-                  6-Digit Code
+                <label htmlFor="forgot-name" className="mb-1.5 block text-xs font-medium text-zinc-400">
+                  Name
                 </label>
                 <input
-                  id="reset-code"
+                  id="forgot-name"
                   type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  autoFocus
+                  autoComplete="name"
                   required
-                  value={code}
+                  maxLength={80}
+                  value={name}
                   onChange={(e) => {
-                    setCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    setName(e.target.value);
                     setError('');
                   }}
-                  placeholder="000000"
-                  className="w-full rounded-md border border-zinc-800 bg-transparent px-3 py-2 text-center font-mono text-base tracking-[0.35em] text-zinc-100 tabular-nums placeholder:text-zinc-700 focus:border-zinc-500 focus:outline-none"
+                  placeholder="Your registered name"
+                  className="w-full rounded-md border border-zinc-800 bg-transparent px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
                 />
               </div>
 
@@ -582,23 +429,13 @@ export function AuthView({ onLogin, onRegisterVerify }: AuthViewProps) {
                 {submitting ? 'Updating...' : 'Reset Password'}
               </button>
 
-              <div className="flex items-center justify-between pt-1 text-xs">
-                <button
-                  type="button"
-                  onClick={() => switchMode('login')}
-                  className="text-zinc-400 hover:text-zinc-200"
-                >
-                  Back to Sign In
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={handleForgotRequestCode}
-                  className="text-zinc-400 hover:text-zinc-200"
-                >
-                  Resend code
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => switchMode('login')}
+                className="w-full text-center text-xs text-zinc-400 hover:text-zinc-200"
+              >
+                Back to Sign In
+              </button>
             </form>
           )}
         </div>
